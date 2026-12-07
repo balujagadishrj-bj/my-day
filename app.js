@@ -80,6 +80,8 @@ const MODE = { kind: null, key: null, keyinfo: null };
 const STATE = {
   page: store.get("page", "today"),
   healthRange: 30,
+  healthTab: store.get("healthTab", "food"),
+  foodDay: 0,
   moneyCycle: 0,
   moneyMonth: 0,
   workCycle: 0,
@@ -173,18 +175,39 @@ const ghRepo = () => store.get("dev:github_repo") || MODE.keyinfo?.repo || "";
 /* ================================================================== domain */
 const NON_SPEND = new Set(["transfer", "savings", "investment", "duplicate", "self transfer"]);
 const GENERIC_CATS = new Set(["", "misc", "uncategorized", "uncategorised", "upi", "innofinsolut", "others", "other"]);
-const DEFAULT_CATS = [{ name: "Tea", emoji: "☕", slot: 2 }, { name: "Grocery", emoji: "🛒", slot: 3 }, { name: "Amazon", emoji: "📦", slot: 4 }, { name: "Bills", emoji: "🧾", slot: 1 }, { name: "Investment", emoji: "📈", slot: 5 }];
-const userCats = () => (Array.isArray(S().expense_categories) && S().expense_categories.length ? S().expense_categories : DEFAULT_CATS);
+const C = (name, emoji, slot, subs) => ({ name, emoji, slot, subs: subs.map(([n, e]) => ({ name: n, emoji: e })) });
+const DEFAULT_CATS = [
+  C("Food & Drink", "🍽️", 2, [["Tea", "☕"], ["Snacks", "🍪"], ["Eating out", "🍛"], ["Swiggy & Zomato", "🛵"]]),
+  C("Groceries", "🛒", 3, [["Vegetables & fruit", "🥬"], ["Fish & meat", "🐟"], ["Milk & bakery", "🥛"], ["Supermarket", "🏪"]]),
+  C("Shopping", "🛍️", 4, [["Amazon", "📦"], ["Clothes", "👕"], ["Electronics", "💻"], ["Home", "🏠"]]),
+  C("Bills", "🧾", 1, [["Electricity", "💡"], ["Mobile & internet", "📱"], ["Subscriptions", "🔁"], ["Rent", "🔑"]]),
+  C("Transport", "🚦", 6, [["Petrol", "⛽"], ["Train", "🚆"], ["Bus & auto", "🛺"], ["Cab", "🚕"]]),
+  C("Health", "💊", 8, [["Pharmacy", "💊"], ["Doctor", "🩺"], ["Gym", "🏋️"]]),
+  C("Family & gifts", "🎁", 7, [["Family", "👨‍👩‍👦"], ["Gifts", "🎁"], ["Donations", "🙏"]]),
+  C("Investment", "📈", 5, [["SIP", "📊"], ["Stocks", "💹"], ["Savings", "🏦"]]),
+];
+const CAT_ALIASES = { grocery: "Groceries", dining: "Eating out", food: "Food & Drink", travel: "Transport", fuel: "Petrol", medical: "Health", "sip payment credited": "SIP" };
+const userCats = () => { const c = S().expense_categories; return Array.isArray(c) && c.length && c.some((x) => x.subs) ? c : DEFAULT_CATS; };
 const slotColor = (n) => (n >= 1 && n <= 8 ? `var(--c${n})` : "var(--ink-3)");
 const UNTAGGED = { name: "Untagged", emoji: "🏷️", slot: 0, untagged: true };
 const OTHER = { name: "Other", emoji: "💸", slot: 0, other: true };
+function findCat(label) {
+  let low = String(label || "").trim().toLowerCase();
+  low = (CAT_ALIASES[low] || low).toLowerCase();
+  for (const m of userCats()) {
+    if (m.name.toLowerCase() === low) return { main: m, sub: null };
+    const s = (m.subs || []).find((x) => x.name.toLowerCase() === low);
+    if (s) return { main: m, sub: s };
+  }
+  return null;
+}
 function catOf(e) {
-  const name = String(e.category || "").trim(), low = name.toLowerCase();
-  const u = userCats().find((c) => c.name.toLowerCase() === low);
-  if (u) return u;
-  if (GENERIC_CATS.has(low)) return UNTAGGED;
+  const f = findCat(e.category);
+  if (f) return { name: f.main.name, emoji: f.sub ? f.sub.emoji : f.main.emoji, slot: f.main.slot, main: f.main, sub: f.sub, label: f.sub ? f.sub.name : f.main.name };
+  if (GENERIC_CATS.has(String(e.category || "").trim().toLowerCase())) return UNTAGGED;
   return OTHER;
 }
+const isInvestment = (e) => catOf(e).main?.name.toLowerCase() === "investment";
 const catBadge = (c, size = 30) => `<span class="catb" style="--cc:${slotColor(c.slot)};width:${size}px;height:${size}px;font-size:${Math.round(size * 0.52)}px" aria-hidden="true">${c.emoji || "💸"}</span>`;
 const S = () => DATA.settings || {};
 function index() {
@@ -242,7 +265,7 @@ function cycleLeave(c) {
   });
   return { taken: [...taken].sort(), planned: planned.sort(), total: taken.size + planned.length, limit: Number(S().casual_leave_limit || 1) };
 }
-const isSpend = (e) => e.type === "Debit" && !NON_SPEND.has(String(e.category || "").toLowerCase()) && e.dup !== "auto";
+const isSpend = (e) => e.type === "Debit" && !NON_SPEND.has(String(e.category || "").toLowerCase()) && e.dup !== "auto" && !isInvestment(e);
 function monthBounds(offset = 0) {
   const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() + offset);
   const start = iso(d), endD = new Date(d.getFullYear(), d.getMonth() + 1, 0);
@@ -252,15 +275,20 @@ function monthMoney(m) {
   const rows = (DATA.expenses || []).filter((e) => inRange(e.date, m.start, m.end));
   const spendRows = rows.filter(isSpend);
   const spent = sum(spendRows, (e) => e.amount);
-  const invested = sum(rows.filter((e) => e.type === "Debit" && String(e.category || "").toLowerCase() === "investment" && e.dup !== "auto"), (e) => e.amount);
+  const invested = sum(rows.filter((e) => e.type === "Debit" && e.dup !== "auto" && (isInvestment(e) || String(e.category || "").toLowerCase() === "investment")), (e) => e.amount);
   const income = Number(S().monthly_income || 50000);
   const budget = Number(S().monthly_budget || 0);
   const t = todayISO();
   const daysLeft = t > m.end ? 0 : daysBetween(t < m.start ? m.start : t, m.end) + 1;
   const groups = new Map();
-  userCats().filter((c) => c.name.toLowerCase() !== "investment").forEach((c) => groups.set(c.name, { cat: c, total: 0, n: 0 }));
-  groups.set("Other", { cat: OTHER, total: 0, n: 0 }); groups.set("Untagged", { cat: UNTAGGED, total: 0, n: 0 });
-  spendRows.forEach((e) => { const c = catOf(e); const g = groups.get(c.name) || groups.get("Other"); g.total += Number(e.amount || 0); g.n++; });
+  userCats().filter((c) => c.name.toLowerCase() !== "investment").forEach((c) => groups.set(c.name, { cat: c, total: 0, n: 0, subs: {} }));
+  groups.set("Other", { cat: OTHER, total: 0, n: 0, subs: {} }); groups.set("Untagged", { cat: UNTAGGED, total: 0, n: 0, subs: {} });
+  spendRows.forEach((e) => {
+    const c = catOf(e), g = groups.get(c.name) || groups.get("Other"), a = Number(e.amount || 0);
+    g.total += a; g.n++;
+    const sk = c.sub ? c.sub.name : (c.untagged || c.other ? (e.category || "Untagged") : "General");
+    g.subs[sk] = (g.subs[sk] || 0) + a;
+  });
   return { rows, spendRows, spent, invested, income, budget, left: income - spent - invested, budgetLeft: budget - spent, daysLeft,
     safeDaily: daysLeft ? Math.max(budget - spent, 0) / daysLeft : 0, groups: [...groups.values()],
     dupAuto: rows.filter((e) => e.dup === "auto"), dupCheck: rows.filter((e) => e.dup === "check"),
@@ -323,8 +351,21 @@ function upcoming(limit = 4) {
   });
   return out.sort((a, b) => a.d.localeCompare(b.d)).slice(0, limit);
 }
-function catChips(selected, act, extra = "") {
-  return `<div class="catchips" role="group" aria-label="Category">${userCats().map((c) => `<button type="button" class="catchip" style="--cc:${slotColor(c.slot)}" aria-pressed="${String(selected || "").toLowerCase() === c.name.toLowerCase()}" data-act="${act}" data-v="${esc(c.name)}" ${extra}>${c.emoji} ${esc(c.name)}</button>`).join("")}</div>`;
+function catPicker(selected, act, extra = "") {
+  const sel = String(selected || "").toLowerCase();
+  return `<div class="catpick">${userCats().map((m) => `<div class="cp-group" style="--cc:${slotColor(m.slot)}">
+    <button type="button" class="cp-main" aria-pressed="${sel === m.name.toLowerCase()}" data-act="${act}" data-v="${esc(m.name)}" ${extra}>${m.emoji} ${esc(m.name)}</button>
+    <div class="catchips">${(m.subs || []).map((s) => `<button type="button" class="catchip" style="--cc:${slotColor(m.slot)}" aria-pressed="${sel === s.name.toLowerCase()}" data-act="${act}" data-v="${esc(s.name)}" ${extra}>${s.emoji} ${esc(s.name)}</button>`).join("")}</div></div>`).join("")}</div>`;
+}
+function quickLabels(n = 5) {
+  const count = {};
+  (DATA.expenses || []).forEach((e) => { if (e.type !== "Debit" || NON_SPEND.has(String(e.category || "").toLowerCase())) return; const f = findCat(e.category); if (f && f.main.name.toLowerCase() !== "investment") { const k = f.sub ? f.sub.name : f.main.name; count[k] = (count[k] || 0) + 1; } });
+  const top = Object.entries(count).sort((a, b) => b[1] - a[1]).map(([k]) => k);
+  for (const k of ["Tea", "Snacks", "Supermarket", "Petrol", "Eating out", "Amazon"]) if (!top.includes(k) && findCat(k)) top.push(k);
+  return top.slice(0, n).map((k) => { const f = findCat(k); return { label: f.sub ? f.sub.name : f.main.name, emoji: f.sub ? f.sub.emoji : f.main.emoji, slot: f.main.slot }; });
+}
+function quickChips(id) {
+  return `<div class="catchips">${quickLabels().map((q) => `<button type="button" class="catchip" style="--cc:${slotColor(q.slot)}" data-act="cat-set" data-id="${esc(id)}" data-v="${esc(q.label)}">${q.emoji} ${esc(q.label)}</button>`).join("")}<button type="button" class="catchip more" data-act="cat-picker" data-id="${esc(id)}">More…</button></div>`;
 }
 
 /* ================================================================== TickTick */
@@ -500,6 +541,7 @@ function applyLocal(route, p, entryId) {
     (DATA.expenses || []).forEach((e) => { if (ids.has(String(e.id))) { e.category = p.category; e._edited = true; } });
   } else if (route === "/api/settings") {
     if (p.expense_categories) DATA.settings.expense_categories = p.expense_categories;
+    if (p.nutrition_goals) DATA.settings.nutrition_goals = { ...(DATA.settings.nutrition_goals || {}), ...p.nutrition_goals };
     if (p.expense_dup_ok_add) { const ids = new Set(p.expense_dup_ok_add.map(String)); (DATA.expenses || []).forEach((e) => { if (ids.has(String(e.id))) delete e.dup; }); }
   } else if (route === "/api/petrol-fill") {
     (DATA.petrol = DATA.petrol || []).push({ id: 1e9 + (DATA.petrol.length), fill_date: p.fill_date, odometer_km: Number(p.odometer_km) || null, liters: Number(p.liters) || null, amount: Number(p.amount) || null, note: p.note || "", ...tag });
@@ -572,7 +614,7 @@ function drawCharts() {
     const spec = CHARTS[el.dataset.chart];
     if (!spec) return;
     const w = el.clientWidth || 320, h = spec.height || 180;
-    el.innerHTML = spec.type === "line" ? lineSVG(spec, w, h) : spec.type === "stack" ? stackSVG(spec, w, h) : barSVG(spec, w, h);
+    el.innerHTML = spec.type === "line" ? lineSVG(spec, w, h) : spec.type === "stack" ? stackSVG(spec, w, h) : spec.type === "treemap" ? treemapSVG(spec, w, h) : spec.type === "diverge" ? divergeSVG(spec, w, h) : barSVG(spec, w, h);
   });
 }
 function yAxis(max, w, h, m, fmt) {
@@ -734,6 +776,15 @@ function renderToday() {
   const evening = new Date().getHours() >= 17;
   const hasHealthToday = h.steps != null;
   const latestH = (DATA.health?.daily || []).slice(-1)[0];
+  const last7 = Array.from({ length: 7 }, (_, i) => addDays(t, i - 6));
+  const fg = foodGoals(), fday = foodDay(t), focusMin = focusToday();
+  const rings = [
+    { label: "Steps", pct: (h.steps || 0) / (s.steps_goal || 8000), color: "var(--s-steps)", val: fmtN(h.steps || 0), goal: fmtN(s.steps_goal), go: "health", tab: "activity" },
+    { label: "Protein", pct: fday.protein / fg.protein, color: "var(--c3)", val: `${fmtN(fday.protein)} g`, goal: `${fg.protein} g`, go: "health", tab: "food", sub: fday.logs.length ? `${fmtN(Math.max(0, fg.kcal - fday.kcal))} kcal left` : "no meals logged yet" },
+    { label: "Focus", pct: focusMin / 80, color: "var(--accent)", val: `${focusMin} min`, goal: "80 min", go: "tasks" },
+    { label: "Sleep", pct: (h.sleep || 0) / ((s.sleep_goal_hours || 8) * 60), color: "var(--s-sleep)", val: h.sleep ? fmtHM(h.sleep) : "–", goal: `${s.sleep_goal_hours} h`, go: "health", tab: "activity" },
+  ];
+  const spendDaily = last7.map((d) => sum(cm.spendRows.filter((e) => e.date === d), (e) => e.amount));
 
   return `<div class="page">
     <div class="hero">
@@ -742,21 +793,29 @@ function renderToday() {
       ${dayStrip()}
     </div>
 
+    <section class="card ringcard">
+      <div class="ringwrap">${ringSVG(rings, 150, 12, 4)}</div>
+      <div class="ringlegend"><p class="ring-sum"><b>${Math.round(avg(rings.map((r) => clamp(r.pct, 0, 1))) * 100)}%</b> of today's goals</p>${rings.map((r) => `<button class="rl" data-go="${r.go}" ${r.tab ? `data-tab="${r.tab}"` : ""}><i style="background:${r.color}"></i><span><b>${r.label}</b><small>${r.val} / ${r.goal}${r.sub ? ` · ${esc(r.sub)}` : ""}</small></span><em>${Math.round(clamp(r.pct, 0, 9.99) * 100)}%</em></button>`).join("")}</div>
+    </section>
+
     <div class="vitals">
       <button class="vital" data-go="health">
         <span class="lab">${icon("steps")}Steps${hasHealthToday ? "" : ` · ${esc(latestH ? relDay(latestH.date) : "no data")}`}</span>
         <span class="val">${fmtN(hasHealthToday ? h.steps : latestH?.steps)}<small> / ${fmtN(s.steps_goal)}</small></span>
         <div class="meter" style="--c:var(--s-steps)"><i style="width:${hasHealthToday ? stepsPct : 0}%"></i></div>
+        ${sparkSVG(last7.map((d) => IDX.health[d]?.steps ?? null), "var(--s-steps)")}
       </button>
       <button class="vital" data-go="health">
         <span class="lab">${icon("moon")}Sleep last night</span>
         <span class="val">${h.sleep ? fmtHM(h.sleep) : "–"}</span>
         <div class="meter" style="--c:var(--s-sleep)"><i style="width:${sleepPct}%"></i></div>
+        ${sparkSVG(last7.map((d) => IDX.health[d]?.sleep ?? null), "var(--s-sleep)")}
       </button>
       <button class="vital" data-go="money">
         <span class="lab">${icon("wallet")}Spent today</span>
         <span class="val">${inr(spentToday)}</span>
         <span class="sub">${cm.budgetLeft > 0 ? `${inr(cm.safeDaily)} a day keeps you on budget` : `Over budget by ${inr(-cm.budgetLeft)}`}</span>
+        ${sparkSVG(spendDaily, "var(--c2)")}
       </button>
       <button class="vital" data-go="work">
         <span class="lab">${icon("clock")}Variance left</span>
@@ -903,7 +962,7 @@ function renderWork() {
   </div>`;
 }
 
-function renderHealth() {
+function renderActivity() {
   const s = S(), r = STATE.healthRange, t = todayISO();
   const days = Array.from({ length: r }, (_, i) => addDays(t, i - r + 1));
   const rows = days.map((d) => ({ d, h: IDX.health[d] || {} }));
@@ -942,6 +1001,30 @@ function renderHealth() {
   </div>`;
 }
 
+function treemapSVG(spec, w, h) {
+  const items = spec.data.filter((d) => d.v > 0).sort((a, b) => b.v - a.v), total = sum(items, (d) => d.v);
+  const rects = [];
+  (function lay(list, x, y, W, H) {   // simple slice-and-dice squarify
+    if (!list.length) return;
+    if (list.length === 1) { rects.push({ ...list[0], x, y, w: W, h: H }); return; }
+    const t = sum(list, (d) => d.v); let acc = 0, i = 0;
+    while (i < list.length - 1 && (acc + list[i].v) / t < 0.5) acc += list[i++].v;
+    if (i === 0) acc = list[0].v, i = 1;
+    const f = acc / t;
+    if (W >= H) { lay(list.slice(0, i), x, y, W * f, H); lay(list.slice(i), x + W * f, y, W * (1 - f), H); }
+    else { lay(list.slice(0, i), x, y, W, H * f); lay(list.slice(i), x, y + H * f, W, H * (1 - f)); }
+  })(items, 0, 0, w, h);
+  let s = `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img" aria-label="${esc(spec.label || "")}"><defs><pattern id="tmstripe" width="8" height="8" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="8" height="8" fill="var(--surface-3)"/><rect width="3" height="8" fill="var(--ink-3)" opacity=".55"/></pattern></defs>`;
+  rects.forEach((r) => {
+    const gw = Math.max(0, r.w - 3), gh = Math.max(0, r.h - 3), pct = Math.round((r.v / total) * 100);
+    s += `<g data-tip="${esc(r.tip || "")}" data-act="cat" data-v="${esc(r.name)}" style="cursor:pointer"><rect x="${r.x + 1.5}" y="${r.y + 1.5}" width="${gw}" height="${gh}" rx="8" fill="${r.color === "untagged" ? "url(#tmstripe)" : r.color}"/>`;
+    const dk = r.color === "untagged" ? " dk" : "";
+    if (gw > 64 && gh > 44) s += `<text x="${r.x + 12}" y="${r.y + 26}" class="tm-l${dk}">${esc(r.emoji)} ${esc(r.name.length > Math.floor(gw / 9) ? r.name.slice(0, Math.floor(gw / 9) - 1) + "…" : r.name)}</text><text x="${r.x + 12}" y="${r.y + 46}" class="tm-v${dk}">${esc(compactINR(r.v))} · ${pct}%</text>`;
+    else if (gw > 30 && gh > 26) s += `<text x="${r.x + gw / 2 + 1.5}" y="${r.y + gh / 2 + 7}" text-anchor="middle" class="tm-e">${esc(r.emoji)}</text>`;
+    s += `</g>`;
+  });
+  return s + "</svg>";
+}
 function stackSVG(spec, w, h) {
   const m = { t: 14, r: 8, b: 22, l: 44 }, data = spec.data;
   const max = niceMax(Math.max(spec.ref || 0, ...data.map((d) => sum(d.segs, (s) => s.v))) * 1.05);
@@ -978,11 +1061,12 @@ function renderMoney() {
   let run = 0;
   const cum = days.map((d) => { if (d > t) return null; run += sum(mm.spendRows.filter((e) => e.date === d), (e) => e.amount); return run; });
   const pace = days.map((_, i) => (mm.budget * (i + 1)) / days.length);
-  const groups = mm.groups.filter((g) => g.total > 0 || !g.cat.other && !g.cat.untagged).sort((a, b) => b.total - a.total);
+  const emptyMains = mm.groups.filter((g) => !g.total && !g.cat.other && !g.cat.untagged);
+  const groups = mm.groups.filter((g) => g.total > 0).sort((a, b) => b.total - a.total);
   const top = Math.max(1, ...groups.map((g) => g.total));
   const segs = groups.filter((g) => g.total > 0);
   const q = STATE.txQuery.toLowerCase();
-  const tx = mm.rows.filter((e) => (!STATE.txCat || catOf(e).name === STATE.txCat) && (!q || `${e.description} ${e.category} ${e.notes} ${e.account}`.toLowerCase().includes(q)));
+  const tx = mm.rows.filter((e) => (!STATE.txCat || catOf(e).name === STATE.txCat || catOf(e).label === STATE.txCat) && (!q || `${e.description} ${e.category} ${e.notes} ${e.account}`.toLowerCase().includes(q)));
   const ps = petrolStats();
   // last 6 months, stacked by category
   const months = Array.from({ length: 6 }, (_, i) => monthBounds((STATE.moneyMonth || 0) - 5 + i));
@@ -990,7 +1074,7 @@ function renderMoney() {
   const stackData = months.map((m) => { const x = monthMoney(m); return { xl: m.short, segs: stackCats.map((c) => ({ v: (x.groups.find((g) => g.cat.name === c.name) || {}).total || 0, color: c.untagged ? "color-mix(in srgb, var(--ink-3) 45%, transparent)" : slotColor(c.slot), name: c.name })),
     tip: `<b>${m.label}</b><br>Spent ${inr(x.spent)}${x.invested ? `<br>Invested ${inr(x.invested)}` : ""}<br>${x.groups.filter((g) => g.total).sort((a, b) => b.total - a.total).slice(0, 5).map((g) => `${g.cat.emoji} ${g.cat.name} ${inr(g.total)}`).join("<br>")}` }; });
   const smallUpi = mm.untagged.filter((e) => Number(e.amount) <= 30);
-  const tea = userCats().find((c) => c.name.toLowerCase() === "tea");
+  const teaF = findCat("Tea"), tea = teaF ? (teaF.sub || teaF.main) : null;
   const dupGroups = mm.dupCheck;
   const dupRow = (e) => `<div class="triage"><div class="a"><b>${inr(e.amount)} <span class="muted">${esc(e.description || "")}</span></b><span>${esc(fmtDate(e.date, true))} · ${esc(e.account || "")} · ${e.dup === "auto" ? "FinArt recorded this payment twice. Not counted." : "Same day, amount and description as another payment. Still counted."}</span></div>
         <div class="btnrow"><button class="btn sm ${e.dup === "auto" ? "ghost" : "danger"}" data-act="dup-yes" data-id="${esc(e.id)}">It's a duplicate</button><button class="btn sm ghost" data-act="dup-ok" data-id="${esc(e.id)}">Not a duplicate</button></div></div>`;
@@ -1009,14 +1093,21 @@ function renderMoney() {
       ${mm.dupAuto.length ? `<p class="muted" style="font-size:.82rem">${mm.dupAuto.length} FinArt double entr${mm.dupAuto.length === 1 ? "y" : "ies"} (${inr(sum(mm.dupAuto, (e) => e.amount))}) left out of these totals.</p>` : ""}
     </section>
     <section class="card">
-      <div class="card-h"><h2>By category</h2>${STATE.txCat ? `<button class="link" data-act="cat" data-v="">Show all</button>` : ""}</div>
-      ${groups.map((g) => `<button class="catrow ${STATE.txCat === g.cat.name ? "on" : ""}" data-act="cat" data-v="${esc(g.cat.name)}">${catBadge(g.cat, 34)}<span class="nm"><b>${esc(g.cat.name)}</b><small>${g.n ? `${g.n} payment${g.n === 1 ? "" : "s"}` : "nothing yet"}${mm.spent && g.total ? ` · ${Math.round((g.total / mm.spent) * 100)}%` : ""}</small><span class="bar"><i style="width:${(g.total / top) * 100}%;background:${g.cat.untagged ? "repeating-linear-gradient(135deg,var(--ink-3) 0 4px,transparent 4px 8px)" : slotColor(g.cat.slot)}"></i></span></span><span class="vv">${inr(g.total)}</span></button>`).join("")}
+      <div class="card-h"><h2>Where it went</h2>${STATE.txCat ? `<button class="link" data-act="cat" data-v="">Show all</button>` : ""}</div>
+      ${segs.length ? chart({ type: "treemap", height: 230, label: "Spending by category", data: segs.map((g) => ({ name: g.cat.name, emoji: g.cat.emoji, v: g.total, color: g.cat.untagged ? "untagged" : slotColor(g.cat.slot),
+        tip: `${g.cat.emoji} <b>${esc(g.cat.name)}</b> ${inr(g.total)} (${Math.round((g.total / Math.max(mm.spent, 1)) * 100)}%)<br>${Object.entries(g.subs).sort((x, y) => y[1] - x[1]).slice(0, 5).map(([k, v]) => `${esc(k)}: ${inr(v)}`).join("<br>")}` })) }) : ""}
+      ${groups.map((g) => {
+        const open = STATE.openCat === g.cat.name, subs = Object.entries(g.subs).sort((x, y) => y[1] - x[1]);
+        return `<div class="catblock ${open ? "open" : ""}"><button class="catrow ${STATE.txCat === g.cat.name ? "on" : ""}" data-act="cat-open" data-v="${esc(g.cat.name)}" aria-expanded="${open}">${catBadge(g.cat, 36)}<span class="nm"><b>${esc(g.cat.name)}</b><small>${g.n ? `${g.n} payment${g.n === 1 ? "" : "s"}` : "nothing yet"}${mm.spent && g.total ? ` · ${Math.round((g.total / mm.spent) * 100)}%` : ""}</small><span class="bar">${g.total ? subs.map(([k, v], i) => `<i style="width:${(v / top) * 100}%;background:${g.cat.untagged ? "repeating-linear-gradient(135deg,var(--ink-3) 0 4px,transparent 4px 8px)" : slotColor(g.cat.slot)};opacity:${Math.max(0.45, 1 - i * 0.18)}" title="${esc(k)}"></i>`).join("") : ""}</span></span><span class="vv">${inr(g.total)}</span></button>
+        ${open ? `<div class="subrows">${subs.length ? subs.map(([k, v]) => { const f = findCat(k); return `<button class="subrow" data-act="cat" data-v="${esc(f ? (f.sub || f.main).name : g.cat.name)}"><span>${f?.sub ? f.sub.emoji : g.cat.emoji} ${esc(k)}</span><span class="vv">${inr(v)}</span></button>`; }).join("") : `<p class="muted" style="font-size:.85rem">No spending here this month.</p>`}<button class="link" data-act="cat" data-v="${esc(g.cat.name)}">Show these transactions</button></div>` : ""}</div>`;
+      }).join("")}
+      ${emptyMains.length ? `<p class="muted" style="font-size:.82rem">Nothing yet this month in ${emptyMains.map((g) => `${g.cat.emoji} ${esc(g.cat.name)}`).join(", ")}.</p>` : ""}
     </section>
     ${mm.untagged.length ? `<section class="card">
       <div class="card-h"><h2>Needs a category</h2><span class="muted" style="font-size:.85rem">${mm.untagged.length} payments</span></div>
       <p class="muted" style="font-size:.85rem">FinArt only says "UPI" for most payments. Tap a category to sort each one.</p>
       ${smallUpi.length && tea ? `<button class="btn ghost sm" data-act="bulk" data-v="${esc(tea.name)}" data-ids="${smallUpi.map((e) => e.id).join(",")}">${tea.emoji} Mark all ${smallUpi.length} payments of ₹30 or less as ${esc(tea.name)}</button>` : ""}
-      <div class="list">${mm.untagged.slice(0, STATE.triageAll ? 200 : 6).map((e) => `<div class="triage"><div class="a"><b>${inr(e.amount)} <span class="muted">${esc(e.description || "")}</span></b><span>${esc(relDay(e.date))} · ${esc(e.account || "")}</span></div>${catChips("", "cat-set", `data-id="${esc(e.id)}"`)}</div>`).join("")}</div>
+      <div class="list">${mm.untagged.slice(0, STATE.triageAll ? 200 : 6).map((e) => `<div class="triage"><div class="a"><b>${inr(e.amount)} <span class="muted">${esc(e.description || "")}</span></b><span>${esc(relDay(e.date))} · ${esc(e.account || "")}</span></div>${quickChips(e.id)}</div>`).join("")}</div>
       ${mm.untagged.length > 6 && !STATE.triageAll ? `<button class="btn ghost" data-act="triage-all">Show all ${mm.untagged.length}</button>` : ""}
     </section>` : ""}
     ${dupGroups.length || mm.dupAuto.length ? `<section class="card">
@@ -1057,6 +1148,219 @@ function renderMoney() {
   </div>`;
 }
 
+
+/* ================================================================== food & nutrition */
+const NUTR = {
+  PROTEIN: ["Protein", "g", 1], CARBOHYDRATES: ["Carbs", "g", 1], DIETARY_FIBER: ["Fibre", "g", 1], SUGAR: ["Sugar", "g", 1],
+  SATURATED_FAT: ["Saturated fat", "g", 1], TRANS_FAT: ["Trans fat", "g", 1], SODIUM: ["Sodium", "mg", 1000], POTASSIUM: ["Potassium", "mg", 1000],
+  CALCIUM: ["Calcium", "mg", 1000], IRON: ["Iron", "mg", 1000], MAGNESIUM: ["Magnesium", "mg", 1000], ZINC: ["Zinc", "mg", 1000],
+  PHOSPHORUS: ["Phosphorus", "mg", 1000], CHOLESTEROL: ["Cholesterol", "mg", 1000], CAFFEINE: ["Caffeine", "mg", 1000],
+  VITAMIN_C: ["Vitamin C", "mg", 1000], VITAMIN_E: ["Vitamin E", "mg", 1000], VITAMIN_B6: ["Vitamin B6", "mg", 1000], NIACIN: ["Niacin", "mg", 1000],
+  THIAMIN: ["Thiamin", "mg", 1000], RIBOFLAVIN: ["Riboflavin", "mg", 1000], VITAMIN_A: ["Vitamin A", "µg", 1e6], VITAMIN_D: ["Vitamin D", "µg", 1e6],
+  VITAMIN_K: ["Vitamin K", "µg", 1e6], VITAMIN_B12: ["Vitamin B12", "µg", 1e6], FOLATE: ["Folate", "µg", 1e6], IODINE: ["Iodine", "µg", 1e6], SELENIUM: ["Selenium", "µg", 1e6],
+};
+const MACRO_KEYS = new Set(["PROTEIN", "CARBOHYDRATES", "DIETARY_FIBER", "SUGAR", "SODIUM"]);
+const MEALS = { BREAKFAST: ["Breakfast", "🌅"], MORNING_SNACK: ["Morning snack", "🍪"], LUNCH: ["Lunch", "🍛"], AFTERNOON_SNACK: ["Evening snack", "☕"], DINNER: ["Dinner", "🌙"], SNACK: ["Snacks", "🍪"], ANYTIME: ["Anytime", "🍽️"], UNKNOWN: ["Other", "🍽️"] };
+const MEAL_ORDER = ["BREAKFAST", "MORNING_SNACK", "LUNCH", "AFTERNOON_SNACK", "SNACK", "DINNER", "ANYTIME", "UNKNOWN"];
+const foodLogs = () => DATA.nutrition?.logs || [];
+function burnedAvg() {
+  const t = todayISO(), v = [];
+  for (let i = 1; i <= 14; i++) { const k = IDX.health[addDays(t, -i)]?.kcal; if (k > 800) v.push(k); }
+  return v.length ? avg(v) : 2400;
+}
+function foodGoals() {
+  const g = { weight_kg: 91, goal: "lose", deficit_kcal: 500, protein_per_kg: 1.4, fat_pct: 30, fiber_g: 30, sugar_max_g: 50, sodium_max_mg: 2000, micros: { IRON: 19, CALCIUM: 1000, VITAMIN_C: 80, POTASSIUM: 3500 }, ...(S().nutrition_goals || {}) };
+  const base = burnedAvg();
+  const kcal = Math.round((g.goal === "lose" ? base - g.deficit_kcal : g.goal === "gain" ? base + g.deficit_kcal : base) / 10) * 10;
+  const protein = Math.round(g.weight_kg * g.protein_per_kg);
+  const fat = Math.round((kcal * g.fat_pct) / 100 / 9);
+  const carbs = Math.max(0, Math.round((kcal - protein * 4 - fat * 9) / 4));
+  return { ...g, burnedAvg: Math.round(base), kcal, protein, fat, carbs };
+}
+function foodDay(d) {
+  const logs = foodLogs().filter((r) => r.date === d);
+  const tot = { kcal: 0, protein: 0, carbs: 0, fat: 0, fiber: 0, sugar: 0, sodium: 0, n: {} };
+  logs.forEach((r) => {
+    tot.kcal += +r.kcal || 0; tot.protein += +r.protein_g || 0; tot.carbs += +r.carbs_g || 0; tot.fat += +r.fat_g || 0;
+    tot.fiber += +r.fiber_g || 0; tot.sugar += +r.sugar_g || 0; tot.sodium += +r.sodium_mg || 0;
+    Object.entries(r.nutrients || {}).forEach(([k, v]) => { tot.n[k] = (tot.n[k] || 0) + (+v || 0); });
+  });
+  const meals = {};
+  logs.forEach((r) => { const k = MEALS[r.meal_type] ? r.meal_type : "UNKNOWN"; (meals[k] = meals[k] || []).push(r); });
+  return { date: d, logs, ...tot, meals, burned: IDX.health[d]?.kcal || null };
+}
+function verdict(day, g = foodGoals()) {
+  if (!day.logs.length) return { tone: "", label: "Nothing logged", short: "–" };
+  const partial = day.date === todayISO();
+  if (partial) {
+    const left = g.kcal - day.kcal;
+    return left >= 0 ? { tone: "good", label: `${fmtN(left)} kcal left for today`, short: `${fmtN(left)} left` } : { tone: "warn", label: `${fmtN(-left)} kcal over today's target`, short: `+${fmtN(-left)}` };
+  }
+  if (!day.burned) return { tone: "", label: "No burn data from Google Health", short: "?" };
+  const def = day.burned - day.kcal;
+  const lowLog = day.kcal < 1000;
+  if (g.goal === "lose") {
+    if (def < 0) return { tone: "bad", label: `Surplus of ${fmtN(-def)} kcal`, short: `+${fmtN(-def)}`, def };
+    if (def < 250) return { tone: "warn", label: `Small deficit, ${fmtN(def)} kcal`, short: `−${fmtN(def)}`, def };
+    if (def <= 800) return { tone: "good", label: `Deficit of ${fmtN(def)} kcal, on target`, short: `−${fmtN(def)}`, def };
+    return { tone: "warn", label: lowLog ? `Deficit ${fmtN(def)} kcal, but only ${fmtN(day.kcal)} kcal logged: was something missed?` : `Big deficit of ${fmtN(def)} kcal: eat enough to recover`, short: `−${fmtN(def)}`, def };
+  }
+  const tol = g.goal === "gain" ? [-400, -150] : [-200, 200];
+  const surplus = -def;
+  const ok = g.goal === "gain" ? surplus >= 150 && surplus <= 450 : Math.abs(def) <= 200;
+  return { tone: ok ? "good" : "warn", label: def >= 0 ? `${fmtN(def)} kcal under` : `${fmtN(-def)} kcal over`, short: def >= 0 ? `−${fmtN(def)}` : `+${fmtN(-def)}`, def, tol };
+}
+function ringSVG(rings, size = 150, stroke = 12, gap = 4) {
+  const c = size / 2;
+  let s = `<svg viewBox="0 0 ${size} ${size}" width="${size}" height="${size}" class="rings" role="img" aria-label="${esc(rings.map((r) => `${r.label} ${Math.round(r.pct * 100)}%`).join(", "))}">`;
+  rings.forEach((r, i) => {
+    const rad = c - stroke / 2 - i * (stroke + gap), len = 2 * Math.PI * rad, p = clamp(r.pct, 0, 1);
+    s += `<circle cx="${c}" cy="${c}" r="${rad}" fill="none" stroke="${r.color}" stroke-opacity=".18" stroke-width="${stroke}"/>`;
+    s += `<circle cx="${c}" cy="${c}" r="${rad}" fill="none" stroke="${r.color}" stroke-width="${stroke}" stroke-linecap="round" stroke-dasharray="${len}" stroke-dashoffset="${len * (1 - p)}" transform="rotate(-90 ${c} ${c})" class="ring-arc"><title>${esc(r.label)}</title></circle>`;
+    if (r.pct > 1) s += `<circle cx="${c}" cy="${stroke / 2 + i * (stroke + gap)}" r="${stroke / 2 - 1.5}" fill="var(--surface)" opacity=".85"/>`;
+  });
+  return s + "</svg>";
+}
+function macroRing(label, val, goal, color, unit = "g", limit = false) {
+  const pct = goal ? val / goal : 0, over = limit && val > goal;
+  return `<div class="macro" data-tip="${esc(`<b>${label}</b><br>${fmtN(val)} ${unit} of ${limit ? "max " : ""}${fmtN(goal)} ${unit}`)}">${ringSVG([{ pct, color: over ? "var(--bad)" : color, label }], 74, 9)}<div class="macro-mid"><b>${fmtN(val)}</b><small>/${fmtN(goal)}${unit}</small></div><span>${esc(label)}</span></div>`;
+}
+function divergeSVG(spec, w, h) {
+  const m = { t: 14, r: 8, b: 22, l: 44 }, data = spec.data;
+  const vals = data.map((d) => d.v).filter((v) => v != null);
+  const hi = niceMax(Math.max(spec.target || 0, ...vals.map((v) => Math.max(v, 0))) * 1.1);
+  const lo = -Math.max(niceMax(Math.max(1, ...vals.map((v) => Math.max(-v, 0))) * 1.1), hi * 0.3);
+  const iw = w - m.l - m.r, ih = h - m.t - m.b, step = iw / Math.max(1, data.length), bw = Math.min(26, step * 0.62);
+  const y = (v) => m.t + ih * (hi - v) / (hi - lo);
+  let s = `<svg viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" role="img" aria-label="${esc(spec.label || "")}">`;
+  [hi, hi / 2, 0, lo].forEach((v, i) => { s += `<line class="gridline" x1="${m.l}" x2="${w - m.r}" y1="${y(v)}" y2="${y(v)}" ${v === 0 ? 'style="stroke:var(--ink-3)"' : ""}/>${i === 1 ? "" : `<text class="axis" x="${m.l - 6}" y="${y(v) + 4}" text-anchor="end">${esc(spec.yfmt(Math.round(v)))}</text>`}`; });
+  if (spec.band) s += `<rect x="${m.l}" y="${y(spec.band[1])}" width="${iw}" height="${y(spec.band[0]) - y(spec.band[1])}" fill="var(--good)" opacity=".08"/>`;
+  if (spec.target) s += `<line class="goal" x1="${m.l}" x2="${w - m.r}" y1="${y(spec.target)}" y2="${y(spec.target)}"/><text class="goal-l" x="${w - m.r}" y="${y(spec.target) - 5}" text-anchor="end">${esc(spec.targetLabel || "")}</text>`;
+  data.forEach((d, i) => {
+    const cx = m.l + step * i + step / 2;
+    if (d.v != null) {
+      const top = y(Math.max(d.v, 0)), bot = y(Math.min(d.v, 0)), hh = Math.max(1, bot - top), r = Math.min(4, hh / 2);
+      s += d.v >= 0 ? `<path d="M${cx - bw / 2},${bot} V${top + r} Q${cx - bw / 2},${top} ${cx - bw / 2 + r},${top} H${cx + bw / 2 - r} Q${cx + bw / 2},${top} ${cx + bw / 2},${top + r} V${bot} Z" fill="${spec.pos}"/>`
+                    : `<path d="M${cx - bw / 2},${top} V${bot - r} Q${cx - bw / 2},${bot} ${cx - bw / 2 + r},${bot} H${cx + bw / 2 - r} Q${cx + bw / 2},${bot} ${cx + bw / 2},${bot - r} V${top} Z" fill="${spec.neg}"/>`;
+    } else s += `<circle cx="${cx}" cy="${y(0)}" r="2" fill="var(--ink-3)" opacity=".6"/>`;
+    s += `<rect class="hit" x="${m.l + step * i}" y="${m.t}" width="${step}" height="${ih}" data-tip="${esc(d.tip)}"/>`;
+  });
+  s += xLabels(data.map((d) => ({ label: d.xl })), (i) => m.l + step * i + step / 2, h, m, w);
+  return s + "</svg>";
+}
+function sparkSVG(vals, color, w = 84, h = 26) {
+  const v = vals.map((x) => (x == null ? null : +x)), nums = v.filter((x) => x != null);
+  if (nums.length < 2) return "";
+  const lo = Math.min(...nums), hi = Math.max(...nums), dx = w / (v.length - 1), y = (x) => h - 3 - ((x - lo) / (hi - lo || 1)) * (h - 6);
+  let d = "", pen = false;
+  v.forEach((x, i) => { if (x == null) { pen = false; return; } d += `${pen ? "L" : "M"}${(i * dx).toFixed(1)},${y(x).toFixed(1)}`; pen = true; });
+  const li = v.length - 1 - [...v].reverse().findIndex((x) => x != null);
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" preserveAspectRatio="none" aria-hidden="true"><path d="${d}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+}
+function renderFood() {
+  const g = foodGoals(), t = todayISO(), d = addDays(t, STATE.foodDay || 0), day = foodDay(d), vd = verdict(day, g);
+  const connected = DATA.nutrition?.connected, anyLogs = foodLogs().length > 0;
+  if (!anyLogs) {
+    return `<section class="card hero-card"><div class="card-h"><h2>Connect your meals</h2></div>
+      <p class="soft">Meals you log in the Google Health app show up here with calories, protein and every nutrient it records, next to what Fitbit says you burned.</p>
+      ${connected ? `<p class="muted">Connected. No meals logged in the last 60 days yet: log one in Google Health and sync.</p>`
+        : MODE.kind === "local" ? `<button class="btn primary" data-act="meals-connect">${icon("sync")}Connect Google Health meals</button><p class="muted" style="font-size:.82rem">A Google sign-in opens once. Tick the Nutrition permission.</p>`
+        : `<p class="muted">Open the dashboard on your PC and press Settings > Connect meals once.</p>`}
+    </section>`;
+  }
+  const days14 = Array.from({ length: 14 }, (_, i) => addDays(t, i - 14));
+  const fd14 = days14.map(foodDay);
+  const defs = fd14.map((x) => (x.logs.length && x.burned ? x.burned - x.kcal : null));
+  const done = defs.filter((x) => x != null);
+  const weekDef = done.slice(-7);
+  const eatenPct = g.kcal ? day.kcal / g.kcal : 0;
+  const burnedShown = d === t ? g.burnedAvg : (day.burned || g.burnedAvg);
+  const maxBar = Math.max(burnedShown, day.kcal, g.kcal) * 1.05;
+  const micros = Object.entries(g.micros || {});
+  const extra = Object.keys(day.n).filter((k) => NUTR[k] && !MACRO_KEYS.has(k) && !(g.micros || {})[k] && day.n[k] > 0);
+  const mealKeys = MEAL_ORDER.filter((k) => day.meals[k]);
+  const mealTotal = Math.max(1, day.kcal);
+  return `
+    <div class="daynav"><button class="btn sm ghost" data-act="fd" data-v="-1" aria-label="Previous day">‹</button><b>${esc(d === t ? "Today" : relDay(d))}</b><span class="muted">${esc(fmtDate(d, true))}</span><button class="btn sm ghost" data-act="fd" data-v="1" aria-label="Next day" ${STATE.foodDay >= 0 ? "disabled" : ""}>›</button></div>
+    <section class="card hero-card">
+      <div class="card-h"><h2>Energy balance</h2>${pill(vd.tone, vd.tone === "good" ? "ok" : "alert", vd.short === "–" ? "Not logged" : vd.tone === "good" ? "On track" : vd.tone === "bad" ? "Surplus" : "Check")}</div>
+      <div class="balance">
+        <div class="bal-num"><span class="num">${d === t ? fmtN(day.kcal) : vd.def != null ? (vd.def >= 0 ? "−" : "+") + fmtN(Math.abs(vd.def)) : fmtN(day.kcal)}</span><small>${d === t ? `of ${fmtN(g.kcal)} kcal target` : vd.def != null ? (vd.def >= 0 ? "kcal deficit" : "kcal surplus") : "kcal eaten"}</small></div>
+        <p class="soft">${esc(vd.label)}</p>
+      </div>
+      <div class="energy">
+        <div class="en-row"><span>🔥 ${d === t ? "Usual burn" : "Burned"}</span><div class="en-bar"><i style="width:${(burnedShown / maxBar) * 100}%;background:var(--c2)"></i></div><b>${fmtN(burnedShown)}</b></div>
+        <div class="en-row"><span>🍽️ Eaten</span><div class="en-bar"><i style="width:${(day.kcal / maxBar) * 100}%;background:var(--c3)"></i><em class="en-target" style="left:${(g.kcal / maxBar) * 100}%" title="Target ${fmtN(g.kcal)} kcal"></em></div><b>${fmtN(day.kcal)}</b></div>
+      </div>
+      <p class="muted" style="font-size:.8rem">Target ${fmtN(g.kcal)} kcal = your 14-day average burn (${fmtN(g.burnedAvg)}) ${g.goal === "lose" ? `− ${fmtN(g.deficit_kcal)}` : g.goal === "gain" ? `+ ${fmtN(g.deficit_kcal)}` : ""}. The dashed mark on the Eaten bar is the target.</p>
+    </section>
+    <section class="card">
+      <div class="card-h"><h2>Macros</h2><button class="link" data-act="food-goals">Edit goals</button></div>
+      <div class="macros">
+        ${macroRing("Protein", day.protein, g.protein, "var(--c3)")}
+        ${macroRing("Carbs", day.carbs, g.carbs, "var(--c4)")}
+        ${macroRing("Fat", day.fat, g.fat, "var(--c6)")}
+        ${macroRing("Fibre", day.fiber, g.fiber_g, "var(--c7)")}
+      </div>
+      <p class="soft" style="font-size:.9rem">${day.protein >= g.protein ? `💪 Protein goal reached (${fmtN(day.protein)} g).` : `💪 ${fmtN(Math.max(0, g.protein - day.protein))} g protein to go${d === t ? " today" : ""}. Goal ${g.protein} g = ${g.protein_per_kg} g × ${g.weight_kg} kg.`}</p>
+    </section>
+    ${mealKeys.length ? `<section class="card"><div class="card-h"><h2>Meals</h2><span class="muted" style="font-size:.85rem">${day.logs.length} foods</span></div>
+      <div class="mealbar">${mealKeys.map((k, i) => { const kc = sum(day.meals[k], (r) => r.kcal); return `<i style="width:${(kc / mealTotal) * 100}%;background:var(--c${[2, 4, 3, 6, 1, 5, 7, 8][i % 8]})" data-tip="${esc(`${MEALS[k][1]} <b>${MEALS[k][0]}</b><br>${fmtN(kc)} kcal`)}"></i>`; }).join("")}</div>
+      ${mealKeys.map((k, i) => `<div class="meal"><div class="meal-h"><span class="dot" style="background:var(--c${[2, 4, 3, 6, 1, 5, 7, 8][i % 8]})"></span><b>${MEALS[k][1]} ${MEALS[k][0]}</b><span class="muted">${fmtN(sum(day.meals[k], (r) => r.kcal))} kcal · ${fmtN(sum(day.meals[k], (r) => r.protein_g))} g protein</span></div>
+        ${day.meals[k].map((r) => `<div class="food"><span>${esc(r.food)}${r.serving ? ` <small class="muted">${esc(r.serving)}</small>` : ""}</span><span class="num">${fmtN(r.kcal)}<small> kcal</small></span></div>`).join("")}</div>`).join("")}
+    </section>` : `<section class="card"><p class="soft">Nothing logged for ${esc(d === t ? "today" : fmtDate(d))} yet.</p></section>`}
+    <section class="card">
+      <div class="card-h"><h2>Vitamins, minerals and limits</h2></div>
+      <div class="nutrients">
+        ${[["Sugar", day.sugar, g.sugar_max_g, "g", true], ["Sodium", day.sodium, g.sodium_max_mg, "mg", true],
+           ...micros.map(([k, goal]) => [NUTR[k]?.[0] || k, (day.n[k] || 0) * (NUTR[k]?.[2] || 1000), goal, NUTR[k]?.[1] || "mg", false])]
+          .map(([name, val, goal, unit, limit]) => { const p = goal ? val / goal : 0, over = limit && p > 1; return `<div class="nut ${over ? "over" : ""}"><span class="nm">${esc(name)}${limit ? ' <small class="muted">limit</small>' : ""}</span><div class="nbar"><i style="width:${clamp(p, 0, 1) * 100}%;background:${limit ? (over ? "var(--bad)" : p > 0.8 ? "var(--warn)" : "var(--c1)") : p >= 1 ? "var(--good)" : "var(--c3)"}"></i>${limit ? "" : '<em style="left:100%"></em>'}</div><span class="vv">${fmtN(val, val < 10 ? 1 : 0)}<small> / ${fmtN(goal)} ${unit}</small></span></div>`; }).join("")}
+        ${extra.length ? `<details class="more"><summary>${extra.length} more nutrients logged</summary>${extra.map((k) => `<div class="nut"><span class="nm">${esc(NUTR[k][0])}</span><span></span><span class="vv">${fmtN(day.n[k] * NUTR[k][2], 1)}<small> ${NUTR[k][1]}</small></span></div>`).join("")}</details>` : ""}
+      </div>
+      <p class="muted" style="font-size:.8rem">Only nutrients your logged foods report are counted, so vitamins can read low when foods lack that data.</p>
+    </section>
+    <section class="card">
+      <div class="card-h"><h2>Deficit, last 14 days</h2><span class="soft" style="font-size:.85rem">${weekDef.length ? `avg ${avg(weekDef) >= 0 ? "−" : "+"}${fmtN(Math.abs(avg(weekDef)))} kcal/day` : ""}</span></div>
+      <div class="legend"><span><i style="background:var(--c3)"></i>Deficit (ate less than burned)</span><span><i style="background:var(--c2)"></i>Surplus</span><span><i class="dash"></i>${g.goal === "lose" ? `Target −${g.deficit_kcal}` : "Target"}</span></div>
+      ${chart({ type: "diverge", height: 190, label: "Daily calorie deficit or surplus", pos: "var(--c3)", neg: "var(--c2)", target: g.goal === "lose" ? g.deficit_kcal : 0, targetLabel: g.goal === "lose" ? `−${g.deficit_kcal}` : "", band: g.goal === "lose" ? [250, 800] : null, yfmt: (v) => (v > 0 ? "−" : v < 0 ? "+" : "") + fmtN(Math.abs(v)),
+        data: fd14.map((x, i) => ({ xl: String(parseISO(x.date).getDate()), v: defs[i], tip: `<b>${fmtDate(x.date, true)}</b><br>${x.logs.length ? `Ate ${fmtN(x.kcal)} · burned ${x.burned ? fmtN(x.burned) : "?"}<br>${defs[i] != null ? (defs[i] >= 0 ? `Deficit ${fmtN(defs[i])}` : `Surplus ${fmtN(-defs[i])}`) : ""} kcal<br>Protein ${fmtN(x.protein)} g` : "No meals logged"}` })) })}
+      <p class="muted" style="font-size:.8rem">${done.length ? `Logged on ${done.length} of the last 14 days. ` : ""}The green band is a sensible fat-loss range (250 to 800 kcal). A gap of 500 kcal a day is roughly 0.4 to 0.5 kg a week.</p>
+    </section>
+    <section class="card">
+      <div class="card-h"><h2>Protein, last 14 days</h2><span class="soft" style="font-size:.85rem">goal hit ${fd14.filter((x) => x.protein >= g.protein).length} days</span></div>
+      ${chart({ type: "bar", height: 160, color: "var(--c3)", goal: g.protein, goalLabel: `${g.protein} g`, label: "Protein per day", yfmt: (v) => `${Math.round(v)}g`,
+        data: fd14.map((x) => ({ label: x.date, xl: String(parseISO(x.date).getDate()), v: x.protein, tip: `<b>${fmtDate(x.date, true)}</b><br>${x.logs.length ? `${fmtN(x.protein)} g protein` : "No meals logged"}` })) })}
+    </section>
+    <p class="muted" style="font-size:.8rem;padding:0 4px">Meals from Google Health, synced ${esc(sinceText(DATA.nutrition?.synced_at))}.</p>`;
+}
+function foodGoalsSheet() {
+  const g = foodGoals();
+  openSheet(`${sheetHead("Food goals")}
+    <form data-form="food-goals" class="page" style="padding:0;gap:12px">
+      <div class="row2"><label class="f">Body weight (kg)<input type="number" name="weight_kg" step="0.1" value="${g.weight_kg}"></label>
+      <label class="f">Goal<select name="goal">${[["lose", "Lose fat"], ["maintain", "Maintain"], ["gain", "Build muscle"]].map(([v, l]) => `<option value="${v}" ${g.goal === v ? "selected" : ""}>${l}</option>`).join("")}</select></label></div>
+      <div class="row2"><label class="f">Deficit or surplus (kcal)<input type="number" name="deficit_kcal" step="50" value="${g.deficit_kcal}"></label>
+      <label class="f">Protein (g per kg)<input type="number" name="protein_per_kg" step="0.1" value="${g.protein_per_kg}"></label></div>
+      <div class="row2"><label class="f">Fat (% of calories)<input type="number" name="fat_pct" value="${g.fat_pct}"></label>
+      <label class="f">Fibre (g)<input type="number" name="fiber_g" value="${g.fiber_g}"></label></div>
+      <div class="row2"><label class="f">Sugar limit (g)<input type="number" name="sugar_max_g" value="${g.sugar_max_g}"></label>
+      <label class="f">Sodium limit (mg)<input type="number" name="sodium_max_mg" value="${g.sodium_max_mg}"></label></div>
+      <b style="font-size:.9rem">Daily micronutrient goals</b>
+      <div class="row2">${Object.entries(g.micros).map(([k, v]) => `<label class="f">${esc(NUTR[k]?.[0] || k)} (${NUTR[k]?.[1] || "mg"})<input type="number" step="0.1" name="m_${k}" value="${v}"></label>`).join("")}</div>
+      <p class="muted" style="font-size:.82rem">Now: ${fmtN(g.kcal)} kcal, ${g.protein} g protein, ${g.carbs} g carbs, ${g.fat} g fat a day. Starting values: protein 1.4 g/kg; sodium and sugar limits from WHO; iron, calcium and vitamin C from ICMR-NIN 2020 for adult men. Adjust them with your doctor or dietitian if you have one.</p>
+      <button class="btn primary">Save goals</button>
+    </form>`);
+}
+function renderHealth() {
+  const tab = STATE.healthTab === "activity" ? "activity" : "food";
+  return `<div class="page">
+    <div class="page-h"><h1>Health</h1>
+      <div class="seg-ctl" role="group" aria-label="Section"><button aria-pressed="${tab === "food"}" data-act="htab" data-v="food">🍽️ Food</button><button aria-pressed="${tab === "activity"}" data-act="htab" data-v="activity">👟 Activity & sleep</button></div>
+    </div>
+    ${tab === "food" ? renderFood() : renderActivity().replace(/^<div class="page">\s*<div class="page-h"><h1>Health<\/h1>/, '<div class="page" style="padding:0"><div class="page-h">')}
+  </div>`;
+}
+
 /* ================================================================== sheets */
 function openSheet(html, { tall = false, onClose } = {}) {
   const root = $("#sheet-root");
@@ -1073,7 +1377,7 @@ function expenseSheet() {
     <form data-form="expense" class="page" style="padding:0;gap:12px">
       <div class="row2"><label class="f">Amount (₹)<input type="number" name="amount" inputmode="decimal" step="0.01" min="0" required></label><label class="f">Date<input type="date" name="expense_date" value="${todayISO()}" required></label></div>
       <label class="f">What was it?<input type="text" name="description" placeholder="Merchant or note" required></label>
-      <div class="f" style="display:grid;gap:6px;font-size:.85rem;color:var(--ink-2)">Category<input type="hidden" name="category" value="">${catChips("", "pick-cat")}</div>
+      <div class="f" style="display:grid;gap:6px;font-size:.85rem;color:var(--ink-2)">Category<input type="hidden" name="category" value="">${catPicker("", "pick-cat")}</div>
       <label class="f">Type<select name="type"><option>Debit</option><option>Credit</option></select></label>
       <label class="f">Paid from<input type="text" name="account" value="Cash"></label>
       <button class="btn primary">Save transaction</button>
@@ -1087,23 +1391,36 @@ function txSheet(id) {
     <dl class="kv"><dt>Amount</dt><dd class="num">${e.type === "Credit" ? "+" : ""}${inr(e.amount, 2)}</dd><dt>Date</dt><dd>${esc(fmtDate(e.date, true))}</dd><dt>Account</dt><dd>${esc(e.account || "–")}</dd><dt>Source</dt><dd>${esc(e.source_file === "finart_web_sync" ? "FinArt" : e.source_file || "–")}</dd></dl>
     ${e.dup ? `<div class="banner">${icon("alert")}<span>${e.dup === "auto" ? "FinArt recorded this payment twice, so this copy is left out of totals." : "Looks like a duplicate of another payment on the same day."}</span></div><div class="btnrow"><button class="btn sm danger" data-act="dup-yes" data-id="${esc(e.id)}">It's a duplicate</button><button class="btn sm ghost" data-act="dup-ok" data-id="${esc(e.id)}">Not a duplicate</button></div>` : ""}
     ${canEdit ? `<form data-form="tx-patch" data-id="${esc(e.id)}" class="page" style="padding:0;gap:12px">
-      <div class="f" style="display:grid;gap:6px;font-size:.85rem;color:var(--ink-2)">Category<input type="hidden" name="category" value="${esc(e.category || "")}">${catChips(e.category, "pick-cat")}</div>
+      <div class="f" style="display:grid;gap:6px;font-size:.85rem;color:var(--ink-2)">Category<input type="hidden" name="category" value="${esc(e.category || "")}">${catPicker(e.category, "pick-cat")}</div>
       <label class="f">Note<input type="text" name="notes" value="${esc(e.notes || "")}"></label>
       <button class="btn primary">Save changes</button>
     </form>` : `<p class="soft">This entry is still on its way to the PC. You can edit it after the next sync.</p>`}`);
 }
-const EMOJIS = ["☕", "🛒", "📦", "🧾", "📈", "🍽️", "🚌", "⛽", "🏥", "🎓", "👨‍👩‍👦", "🎁", "📱", "🎬", "👕", "🏠", "💊", "✈️", "🐟", "💸"];
+const EMOJIS = [...new Set(["🍪", "🍛", "🥬", "🐟", "🥛", "📚", "🎓", "🐾", "💇", "🎮", "☕", "🛒", "📦", "🧾", "📈", "🍽️", "🚌", "⛽", "🏥", "🎓", "👨‍👩‍👦", "🎁", "📱", "🎬", "👕", "🏠", "💊", "✈️", "🐟", "💸"])];
 function catsSheet() {
   const cats = userCats(), used = new Set(cats.map((c) => c.slot)), free = [1, 2, 3, 4, 5, 6, 7, 8].find((n) => !used.has(n)) || 0;
+  const count = (name) => (DATA.expenses || []).filter((e) => { const f = findCat(e.category); return f && (f.sub ? f.sub.name : f.main.name) === name; }).length;
   openSheet(`${sheetHead("Categories")}
-    <div class="list">${cats.map((c, i) => `<div class="li">${catBadge(c, 34)}<div class="a" style="padding-left:10px"><b>${esc(c.name)}</b><span>${sum((DATA.expenses || []).filter((e) => catOf(e).name === c.name), (e) => 1)} transactions</span></div><button class="btn sm ghost" data-act="cat-del" data-i="${i}" aria-label="Remove ${esc(c.name)}">Remove</button></div>`).join("")}</div>
-    <form data-form="cat-add" class="page" style="padding:0;gap:10px">
-      <label class="f">New category<input type="text" name="name" maxlength="24" placeholder="e.g. Food, Travel, Family" required></label>
+    <p class="muted" style="font-size:.85rem">Main categories get a colour; sub-categories sit inside them. Removing one doesn't change past transactions, they show as Other.</p>
+    ${cats.map((m, i) => `<div class="cm-main" style="--cc:${slotColor(m.slot)}">
+      <div class="cm-head">${catBadge(m, 34)}<b>${esc(m.name)}</b><span class="muted" style="font-size:.8rem">${count(m.name) ? `${count(m.name)} tagged` : ""}</span><button class="btn sm ghost" data-act="cat-del" data-i="${i}" aria-label="Remove ${esc(m.name)}">Remove</button></div>
+      <div class="catchips">${(m.subs || []).map((s, k) => `<span class="catchip static">${s.emoji} ${esc(s.name)}<button type="button" class="x" data-act="sub-del" data-i="${i}" data-k="${k}" aria-label="Remove ${esc(s.name)}">×</button></span>`).join("") || `<span class="muted" style="font-size:.85rem">No sub-categories yet</span>`}</div>
+    </div>`).join("")}
+    <form data-form="sub-add" class="page cm-form" style="padding:0;gap:10px">
+      <b>Add a sub-category</b>
+      <div class="row2"><select name="main" aria-label="Main category">${cats.map((m, i) => `<option value="${i}">${m.emoji} ${esc(m.name)}</option>`).join("")}</select><input type="text" name="name" maxlength="28" placeholder="e.g. Biryani, Books" required aria-label="Sub-category name"></div>
+      <input type="hidden" name="emoji" value="💸">
+      <div class="emojis" role="group" aria-label="Emoji">${EMOJIS.map((em) => `<button type="button" class="emo" data-act="pick-emoji" data-v="${em}" aria-pressed="${em === "💸"}">${em}</button>`).join("")}</div>
+      <button class="btn primary">Add sub-category</button>
+    </form>
+    <form data-form="cat-add" class="page cm-form" style="padding:0;gap:10px">
+      <b>Add a main category</b>
+      <input type="text" name="name" maxlength="28" placeholder="e.g. Education, Pets" required aria-label="Main category name">
       <input type="hidden" name="emoji" value="💸"><input type="hidden" name="slot" value="${free}">
       <div class="emojis" role="group" aria-label="Emoji">${EMOJIS.map((em) => `<button type="button" class="emo" data-act="pick-emoji" data-v="${em}" aria-pressed="${em === "💸"}">${em}</button>`).join("")}</div>
-      <p class="muted" style="font-size:.82rem">${free ? "It gets the next free colour." : "All 8 colours are in use, so it will be grey."} Removing a category doesn't change past transactions; they show as Other.</p>
-      <button class="btn primary">Add category</button>
-    </form>`);
+      <p class="muted" style="font-size:.82rem">${free ? "It gets the next free colour." : "All 8 colours are in use, so it will be grey."}</p>
+      <button class="btn primary">Add main category</button>
+    </form>`, { tall: false });
 }
 function petrolSheet(date = todayISO()) {
   const last = IDX.fuel[IDX.fuel.length - 1];
@@ -1186,8 +1503,12 @@ function settingsSheet() {
       <p class="soft">Syncing runs here. After each sync the phone copy is encrypted and uploaded${MODE.local?.phone_configured ? "" : " once you run 'Setup Phone Dashboard.bat'"}.</p>
       <div class="btnrow"><button class="btn primary" data-act="sync-all">${icon("sync")}Sync everything</button>${MODE.local?.phone_configured ? `<button class="btn ghost" data-act="publish">Update phone now</button>` : ""}<a class="btn ghost" href="/classic">Classic view</a></div>
       <p class="muted" id="syncmsg" style="font-size:.85rem"></p></section>` : ""}
+    <section class="card"><div class="card-h"><h2>Food</h2></div>
+      <p class="soft">${DATA.nutrition?.connected ? `Meals from Google Health are connected (synced ${esc(sinceText(DATA.nutrition?.synced_at))}).` : "Meals from Google Health are not connected yet."}</p>
+      <div class="btnrow"><button class="btn ghost" data-act="food-goals">Edit food goals</button>${local && !DATA.nutrition?.connected ? `<button class="btn primary" data-act="meals-connect">${icon("sync")}Connect meals</button>` : ""}</div>
+    </section>
     <section class="card"><div class="card-h"><h2>Data</h2></div>
-      <dl class="kv">${row("Snapshot", DATA.published_at || DATA.generated_at)}${row("MyPunch", src.mypunch)}${row("Google Health", src.health)}${row("FinArt", src.finart)}${row("TickTick", src.ticktick)}${row("Timeline", src.timeline)}</dl>
+      <dl class="kv">${row("Snapshot", DATA.published_at || DATA.generated_at)}${row("MyPunch", src.mypunch)}${row("Google Health", src.health)}${row("Meals", DATA.nutrition?.synced_at)}${row("FinArt", src.finart)}${row("TickTick", src.ticktick)}${row("Timeline", src.timeline)}</dl>
     </section>
     ${!local ? `<section class="card"><div class="card-h"><h2>Send entries to the PC</h2></div>
       <p class="soft">Needs a GitHub fine-grained token for ${esc(ghRepo() || "your dashboard repo")} with <b>Contents: Read and write</b>. It stays on this phone.</p>
@@ -1241,7 +1562,7 @@ function go(page) { STATE.page = page; store.set("page", page); window.scrollTo(
 /* ================================================================== events */
 document.addEventListener("click", async (ev) => {
   const goBtn = ev.target.closest("[data-go]");
-  if (goBtn) { closeSheet(); return go(goBtn.dataset.go); }
+  if (goBtn) { closeSheet(); if (goBtn.dataset.tab) { STATE.healthTab = goBtn.dataset.tab; store.set("healthTab", goBtn.dataset.tab); } return go(goBtn.dataset.go); }
   const el = ev.target.closest("[data-act]");
   if (ev.target.closest("[data-tip]") && !el) { showTip(ev.target.closest("[data-tip]"), ev); return; }
   if (!el) { hideTip(); return; }
@@ -1261,6 +1582,17 @@ document.addEventListener("click", async (ev) => {
     case "triage-all": STATE.triageAll = true; render(); break;
     case "mm": STATE.moneyMonth = Math.min(0, (STATE.moneyMonth || 0) + Number(v)); STATE.txCat = ""; STATE.txAll = false; render(); break;
     case "cats": catsSheet(); break;
+    case "htab": STATE.healthTab = v; store.set("healthTab", v); render(); break;
+    case "fd": STATE.foodDay = Math.min(0, (STATE.foodDay || 0) + Number(v)); render(); break;
+    case "food-goals": foodGoalsSheet(); break;
+    case "meals-connect": closeSheet(); toast("A Google sign-in window is opening on this PC. Allow Nutrition."); await localSync("/api/sync/meals"); break;
+    case "cat-open": STATE.openCat = STATE.openCat === v ? null : v; render(); break;
+    case "cat-picker": openSheet(`${sheetHead("Pick a category")}${catPicker("", "cat-set", `data-id="${esc(el.dataset.id)}"`)}`); break;
+    case "sub-del": {
+      const cats = JSON.parse(JSON.stringify(userCats())); const m = cats[Number(el.dataset.i)];
+      m.subs = (m.subs || []).filter((_, k) => k !== Number(el.dataset.k));
+      closeSheet(); await submit("/api/settings", { expense_categories: cats }, "Sub-category removed"); break;
+    }
     case "pick-cat": {
       const f = el.closest("form"); if (!f) break;
       f.querySelector('[name="category"]').value = v;
@@ -1272,12 +1604,12 @@ document.addEventListener("click", async (ev) => {
       $$('[data-act="pick-emoji"]', f).forEach((b) => b.setAttribute("aria-pressed", b === el));
       break;
     }
-    case "cat-set": await submit("/api/transaction", { action: "patch", id: Number(el.dataset.id), category: v }, `Moved to ${v}`); break;
+    case "cat-set": closeSheet(); await submit("/api/transaction", { action: "patch", id: Number(el.dataset.id), category: v }, `Moved to ${v}`); break;
     case "bulk": await submit("/api/transactions-bulk", { ids: el.dataset.ids.split(",").map(Number), category: v }, `Marked as ${v}`); break;
     case "dup-yes": closeSheet(); await submit("/api/transaction", { action: "patch", id: Number(el.dataset.id), category: "Duplicate" }, "Marked as duplicate"); break;
     case "dup-ok": closeSheet(); await submit("/api/settings", { expense_dup_ok_add: [el.dataset.id] }, "Kept as a real payment"); break;
     case "cat-del": {
-      const cats = userCats().filter((_, i) => i !== Number(el.dataset.i));
+      const cats = JSON.parse(JSON.stringify(userCats())).filter((_, i) => i !== Number(el.dataset.i));
       if (!cats.length) { toast("Keep at least one category.", "error"); break; }
       closeSheet(); await submit("/api/settings", { expense_categories: cats }, "Category removed"); break;
     }
@@ -1348,11 +1680,23 @@ document.addEventListener("submit", async (ev) => {
       if (!(Number(fd.amount) > 0)) throw new Error("Enter an amount above zero.");
       if (!fd.category) fd.category = "Uncategorized";
       closeSheet(); await submit("/api/transaction", fd, "Transaction saved");
+    } else if (kind === "food-goals") {
+      const micros = {}; Object.keys(fd).filter((k) => k.startsWith("m_")).forEach((k) => { micros[k.slice(2)] = Number(fd[k]); });
+      const goals = { weight_kg: +fd.weight_kg, goal: fd.goal, deficit_kcal: +fd.deficit_kcal, protein_per_kg: +fd.protein_per_kg, fat_pct: +fd.fat_pct, fiber_g: +fd.fiber_g, sugar_max_g: +fd.sugar_max_g, sodium_max_mg: +fd.sodium_max_mg, micros };
+      closeSheet(); await submit("/api/settings", { nutrition_goals: goals }, "Food goals saved");
+    } else if (kind === "sub-add") {
+      const name = (fd.name || "").trim();
+      if (!name) throw new Error("Give the sub-category a name.");
+      if (findCat(name)) throw new Error("That name is already used.");
+      const cats = JSON.parse(JSON.stringify(userCats()));
+      const m = cats[Number(fd.main)]; m.subs = [...(m.subs || []), { name, emoji: fd.emoji || m.emoji }];
+      closeSheet(); await submit("/api/settings", { expense_categories: cats }, `Added ${name} under ${m.name}`);
     } else if (kind === "cat-add") {
       const name = (fd.name || "").trim();
       if (!name) throw new Error("Give the category a name.");
       if (userCats().some((c) => c.name.toLowerCase() === name.toLowerCase())) throw new Error("That category already exists.");
-      const cats = [...userCats(), { name, emoji: fd.emoji || "💸", slot: Number(fd.slot) || 0 }];
+      if (findCat(name)) throw new Error("That name is already used.");
+      const cats = [...JSON.parse(JSON.stringify(userCats())), { name, emoji: fd.emoji || "💸", slot: Number(fd.slot) || 0, subs: [] }];
       closeSheet(); await submit("/api/settings", { expense_categories: cats }, `Added ${name}`);
     } else if (kind === "tx-patch") {
       closeSheet(); await submit("/api/transaction", { action: "patch", id: Number(f.dataset.id), category: fd.category, notes: fd.notes }, "Transaction updated");
